@@ -21,7 +21,7 @@ wol-proxy runs on an always-on machine on the same LAN as the llama-swap server.
 # minimal
 $ ./wol-proxy -mac BA:DC:0F:FE:E0:00 -upstream http://192.168.1.13:8080
 
-# everything
+# other options
 $ ./wol-proxy -mac BA:DC:0F:FE:E0:00 -upstream http://192.168.1.13:8080 \
     # use debug log level
     -log debug \
@@ -39,17 +39,29 @@ $ ./wol-proxy -mac BA:DC:0F:FE:E0:00 -upstream http://192.168.1.13:8080 \
     -require-confirm
 ```
 
+## Keep peer catalog refreshes from waking the server
+
+Point the llama-swap peer's `proxy` at wol-proxy and exclude its catalog path:
+
+```shell
+./wol-proxy -mac BA:DC:0F:FE:E0:00 -upstream http://192.168.1.13:8080 \
+    -no-wake /v1/models -wake-interval 15
+```
+
+Peers periodically fetch `GET /v1/models` even with a static model list. `-no-wake` takes comma-separated, case-sensitive path prefixes (default empty). While the server is not ready, matching requests get `503 Service Unavailable` immediately without a wake packet. Once ready, they proxy normally. Use the configured catalog path if it differs from `/v1/models`.
+
 ## How it works
 
 - wol-proxy keeps an SSE connection open to the upstream's `/api/events`. While it is connected the upstream is "ready". If it fails or closes, the upstream is "not ready" and wol-proxy retries with a growing delay (up to 10 seconds).
 - Every 10 seconds it also requests the upstream's `/wol-health`. If that gets no response within 5 seconds (for example the machine suspended without closing the connection), the upstream is marked not ready.
 - A request that arrives while the upstream is not ready sends a Wake-on-LAN packet (UDP broadcast to port 9, to `-broadcast`) and waits for the upstream to become ready. On a router, `255.255.255.255` follows the default route out of the WAN port; set `-broadcast` to the LAN's directed broadcast address. Requests to `/api/events` do not wake the server.
+- A machine shutting down may ignore the first packet. Held requests share one initial packet and one retry every `-wake-interval` seconds (default `15`, `0` disables retries). Retries stop when the server is ready or the last waiting request times out or disconnects. Returning a loading page does not keep retries running.
 - If `llama-swap` uses `apiKeys`, pass `-api-key` (or `LLAMA_SWAP_API_KEY`), otherwise wol-proxy cannot read `/api/events` and never sees the upstream as ready.
 - Wake-on-LAN must be enabled on the server's network card (and BIOS), and the packet is a LAN broadcast, so wol-proxy has to be on the same network segment as the server.
 
 ## Require confirmation
 
-By default any request wakes the server. With `-require-confirm`, nothing is sent until the user agrees:
+With `-require-confirm`, nothing is sent until the user agrees:
 
 - Browser requests to `/` and `/ui/` show a page with a "Start server" button. Pressing it sends the WoL packet and shows the loading page until the server is ready.
 - All other requests (e.g. API calls) fail immediately with `503 Service Unavailable` and no WoL packet is sent.

@@ -3,7 +3,7 @@ title: Wake a suspended llama-swap server with wol-proxy
 summary: wol-proxy sits in front of llama-swap, sends a Wake-on-LAN packet when a request arrives and the server is asleep, and holds the request until the server is back.
 category: guides
 tags: [wol-proxy, wake-on-lan, wol, suspend, power, energy, broadcast, tools]
-updated: 2026-12-18
+updated: 2026-12-25
 ---
 
 # Wake a suspended llama-swap server with wol-proxy
@@ -32,10 +32,23 @@ go build -o wol-proxy ./cmd/wol-proxy
 | `-upstream` | required | llama-swap URL |
 | `-listen` | `:8080` | where wol-proxy listens |
 | `-timeout` | `60` | seconds a request waits for the server before failing with `408` |
+| `-no-wake` | empty | comma-separated, case-sensitive path prefixes that do not wake the server |
+| `-wake-interval` | `15` | seconds between wake packets while requests wait (`0` disables retries) |
 | `-api-key` | none | key for llama-swap's `apiKeys`; also read from `LLAMA_SWAP_API_KEY` |
 | `-broadcast` | `255.255.255.255` | IPv4 address the Wake-on-LAN packet is sent to |
 | `-require-confirm` | off | ask before waking (below) |
 | `-log` | `info` | `debug`, `info`, `warn` or `error` |
+
+## Keep a peer asleep between inference requests
+
+When a llama-swap peer points at wol-proxy, pass `-no-wake /v1/models`.
+Even a static model list gets periodic catalog refreshes. Matching requests
+return `503` immediately while the server is asleep and proxy normally once
+ready. Other requests, such as chat completions, can still wake it.
+
+If the first packet arrives during shutdown, the machine may ignore it.
+Held requests share one retry per interval until the server is ready or
+the last waiter disconnects or times out.
 
 ## How it knows the server is up
 

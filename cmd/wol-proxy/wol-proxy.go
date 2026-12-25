@@ -34,12 +34,14 @@ const wakePath = "/wol-wake"
 const maxTrackedWake = 10 * time.Minute
 
 var (
-	flagMac      = flag.String("mac", "", "mac address to send WoL packet to")
-	flagUpstream = flag.String("upstream", "", "upstream proxy address to send requests to")
-	flagListen   = flag.String("listen", ":8080", "listen address to listen on")
-	flagLog      = flag.String("log", "info", "log level (debug, info, warn, error)")
-	flagTimeout  = flag.Int("timeout", 60, "seconds requests wait for upstream response before failing")
-	flagAPIKey   = flag.String("api-key", "", "API key sent as Bearer token to the upstream SSE endpoint (falls back to LLAMA_SWAP_API_KEY env var)")
+	flagMac          = flag.String("mac", "", "mac address to send WoL packet to")
+	flagUpstream     = flag.String("upstream", "", "upstream proxy address to send requests to")
+	flagListen       = flag.String("listen", ":8080", "listen address to listen on")
+	flagLog          = flag.String("log", "info", "log level (debug, info, warn, error)")
+	flagTimeout      = flag.Int("timeout", 60, "seconds requests wait for upstream response before failing")
+	flagNoWake       = flag.String("no-wake", "", "comma-separated path prefixes that return 503 instead of waking the upstream")
+	flagWakeInterval = flag.Int("wake-interval", 15, "seconds between wake packets while requests wait (0 disables retries)")
+	flagAPIKey       = flag.String("api-key", "", "API key sent as Bearer token to the upstream SSE endpoint (falls back to LLAMA_SWAP_API_KEY env var)")
 
 	flagBroadcast = flag.String("broadcast", "255.255.255.255", "IPv4 address the WoL packet is sent to; a directed broadcast such as 192.168.1.255 picks the interface on multi-homed hosts")
 
@@ -80,6 +82,10 @@ func main() {
 
 	if *flagTimeout < 1 {
 		slog.Error("timeout must be greater than 0")
+		return
+	}
+	if *flagWakeInterval < 0 {
+		slog.Error("wake-interval must not be negative")
 		return
 	}
 
@@ -139,6 +145,9 @@ const (
 )
 
 type proxyServer struct {
+	noWake        string
+	wakeInterval  time.Duration
+	sendPacket    func(string) error
 	upstreamProxy *httputil.ReverseProxy
 	failCount     int
 	statusMutex   sync.RWMutex
@@ -147,12 +156,16 @@ type proxyServer struct {
 	sseBody       io.Closer
 
 	// guarded by statusMutex
+	wake      *wakeCycle
 	wakeStart time.Time     // when the pending wake began, zero if none
 	lastWake  time.Duration // how long the last wake took, zero if unknown
 }
 
 func newProxyServer(url *url.URL) *proxyServer {
 	return &proxyServer{
+		noWake:        *flagNoWake,
+		wakeInterval:  time.Duration(*flagWakeInterval) * time.Second,
+		sendPacket:    sendMagicPacket,
 		upstreamProxy: httputil.NewSingleHostReverseProxy(url),
 		status:        notready,
 		failCount:     0,
@@ -304,6 +317,12 @@ func (p *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	asleep := p.getStatus() == notready
+	if asleep && p.skipWake(r.URL.Path) {
+		http.Error(w, "upstream is not ready", http.StatusServiceUnavailable)
+		return
+	}
+
 	if *flagRequireConfirm && r.URL.Path == wakePath {
 		switch r.Method {
 		case http.MethodPost:
@@ -315,7 +334,7 @@ func (p *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if p.getStatus() == notready {
+	if asleep {
 		path := r.URL.Path
 		if strings.HasPrefix(path, "/api/events") {
 			slog.Debug("Skipping wake up", "req", path)
@@ -337,37 +356,23 @@ func (p *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		slog.Info("upstream not ready, sending magic packet", "req", path, "from", r.RemoteAddr)
-		p.beginWake()
-		if err := sendMagicPacket(*flagMac); err != nil {
-			slog.Warn("failed to send magic WoL packet", "error", err)
-		}
-
 		// For root or UI path requests, return loading page with status polling
 		// the web page will do the polling and redirect when ready
 		if path == "/" || strings.HasPrefix(path, "/ui/") {
+			p.beginWake()
+			p.sendWake()
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
 			fmt.Fprint(w, loadingPageHTML)
 			return
 		}
 
-		ticker := time.NewTicker(250 * time.Millisecond)
-		timeout, cancel := context.WithTimeout(context.Background(), time.Duration(*flagTimeout)*time.Second)
-		defer cancel()
-	loop:
-		for {
-			select {
-			case <-timeout.Done():
+		if err := p.waitForWake(r.Context()); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
 				slog.Info("timeout waiting for upstream to be ready")
 				http.Error(w, "timeout", http.StatusRequestTimeout)
-				return
-			case <-ticker.C:
-				if p.getStatus() == ready {
-					ticker.Stop()
-					break loop
-				}
 			}
+			return
 		}
 	}
 
@@ -385,9 +390,7 @@ func (p *proxyServer) handleWake(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("start confirmed, sending magic packet", "from", r.RemoteAddr)
 	p.beginWake()
-	if err := sendMagicPacket(*flagMac); err != nil {
-		slog.Warn("failed to send magic WoL packet", "error", err)
-	}
+	p.sendWake()
 
 	http.Redirect(w, r, wakePath, http.StatusSeeOther)
 }
@@ -451,6 +454,10 @@ func (p *proxyServer) setStatus(status upstreamStatus) {
 	p.statusMutex.Lock()
 	defer p.statusMutex.Unlock()
 	p.status = status
+	if status == ready && p.wake != nil {
+		close(p.wake.ready)
+		p.wake = nil
+	}
 
 	if status == ready && !p.wakeStart.IsZero() {
 		if d := time.Since(p.wakeStart); d <= maxTrackedWake {
