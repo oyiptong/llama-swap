@@ -615,6 +615,7 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	// not count: it can change while the load is stuck, e.g. a growing ETA.
 	// Without a progress value, the deadline is fixed as before.
 	deadline := time.Now().Add(healthCheckTimeout)
+	healthCtx := context.WithValue(startCtx, healthCheckKey{}, true)
 	var lastReport *LoadingProgress
 	var lastProgress *float64
 	for {
@@ -633,19 +634,19 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 			return abort(fmt.Errorf("health check timed out after %v", healthCheckTimeout))
 		}
 
-		// Tagged so the proxy ErrorHandler logs a not-yet-listening upstream
-		// at debug rather than as a proxy error once per poll.
-		checkCtx := context.WithValue(startCtx, healthCheckKey{}, true)
+		checkCtx, cancelCheck := context.WithDeadline(healthCtx, deadline)
 		req, _ := http.NewRequestWithContext(checkCtx, "GET", p.config.CheckEndpoint, nil)
 		rr := httptest.NewRecorder()
 		reverseProxy.ServeHTTP(rr, req)
-		resp := rr.Result()
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
+		checkErr := checkCtx.Err()
+		cancelCheck()
+		// A canceled body read can leave a partial 200 or progress report.
+		if checkErr != nil {
+			continue
+		}
+		if rr.Code == http.StatusOK {
 			p.proxyLogger.Infof("<%s> Health check passed on %s%s", p.id, p.config.Proxy, p.config.CheckEndpoint)
 			break
-		} else if startCtx.Err() != nil {
-			return abort(ErrStartAborted)
 		}
 
 		if lp, ok := parseLoadingProgress(rr.Body.Bytes()); ok {

@@ -148,6 +148,48 @@ func TestProcessCommand_LoadingProgressExtendsTimeout(t *testing.T) {
 	}
 }
 
+func TestProcessCommand_HealthTimeoutDuringProbe(t *testing.T) {
+	skipIfNoSimpleResponder(t)
+
+	for _, phase := range []string{"headers", "body"} {
+		t.Run(phase, func(t *testing.T) {
+			canceled := make(chan struct{}, 1)
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if phase == "body" {
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+				}
+				select {
+				case <-r.Context().Done():
+					canceled <- struct{}{}
+				case <-time.After(3 * time.Second):
+					// A late 200 must not make the process ready.
+				}
+			}))
+			defer mock.Close()
+			cmd, _ := simpleResponderCmd(t, "-silent")
+			p := newProcessCommand(t, config.ModelConfig{
+				Cmd:           cmd,
+				Proxy:         mock.URL,
+				CheckEndpoint: "/health",
+			})
+			defer p.Stop(testStopTimeout)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			err := p.EnsureReady(ctx, time.Second)
+			if err == nil || !strings.Contains(err.Error(), "health check timed out") {
+				t.Fatalf("EnsureReady = %v, state = %s, want health timeout", err, p.State())
+			}
+			select {
+			case <-canceled:
+			case <-ctx.Done():
+				t.Fatal("health request was not canceled")
+			}
+		})
+	}
+}
+
 // TestProcessCommand_LoadingProgressStalls checks that only a change in the
 // reported progress value holds the start open past the health check timeout.
 func TestProcessCommand_LoadingProgressStalls(t *testing.T) {
